@@ -1,0 +1,35 @@
+{
+    "domain": {
+        "indices": {
+            "type": "integer",
+            "min": 4,
+            "max": 40
+        },
+        "divisor": 20,
+        "fractions": {
+            "min": 1,
+            "max": 4
+        },
+        "max_fraction": 1.20
+    },
+    "simulation": {
+        "group_median": [2.4, 4.0],
+        "group_std": [0.18],
+        "quantile": 21,
+        "instant": 96,
+        "center": [0.22, 0.55],
+        "width": [0.04, 0.055],
+        "cost": 0.06
+    },
+    "constraints": {
+        "H": 0.12,
+        "ref_quantity": 0.6,
+        "frac_nb": 2
+    },
+    "surrogate": {
+        "kernel": "Matern",
+        "nu": 2.5,
+        "length_scale": [0.25, 0.50],
+        "alpha": 1e-9
+    }
+}
