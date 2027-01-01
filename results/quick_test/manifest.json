@@ -1,0 +1,23 @@
+{
+  "status": "failed",
+  "dose_seeds": [
+    1001,
+    1002,
+    1003,
+    1004,
+    1005,
+    1006,
+    1007,
+    1008,
+    1009,
+    1010
+  ],
+  "source": "synthetic_only",
+  "versions": {
+    "numpy": "2.6.0",
+    "scipy": "1.18.1",
+    "pandas": "3.1.2",
+    "pydantic": "2.14.4"
+  },
+  "error": "unsupported operand type(s) for *: 'NoneType' and 'float'"
+}

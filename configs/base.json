@@ -61,7 +61,7 @@
   "cards": {
     "version": "1.0",
     "overall_confidence": "medium",
-    "provenance_coefficients": {
+    "origin_coefficients": {
       "human": 1.0
     },
     "beliefs": {
@@ -73,7 +73,7 @@
             "center": [0.75, 3],
             "std": [0.30, 0.90],
             "weight": 1.0,
-            "provenance": "human"
+            "origin": "human"
           }
         ]
       },
@@ -85,7 +85,7 @@
             "center": [1.25, 4],
             "std": [0.30, 0.90],
             "weight": 1.0,
-            "provenance": "human"
+            "origin": "human"
           }
         ]
       }

@@ -46,13 +46,12 @@ class Grid:
     n_min: int
     n_max: int
 
-    def __len__(self) -> int:
-        return len(self.candidates)
-    
     @property
     def axes(self):
         return ("quantity", "fractions")
 
+    def __len__(self) -> int:
+        return len(self.candidates)
 
 
 # ============================================================
@@ -215,11 +214,11 @@ def build_grid(config: dict) -> Grid:
 
     normalized[:, 0] = (
         raw[:, 0] - D_min
-    ) / (D_max - D_min)
+    ) / (D_max - D_min or 1.0)
 
     normalized[:, 1] = (
         raw[:, 1] - n_min
-    ) / (n_max - n_min)
+    ) / (n_max - n_min or 1.0)
 
     return Grid(
         candidates=candidates,

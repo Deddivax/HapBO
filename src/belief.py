@@ -15,7 +15,7 @@ from pydantic import (
     model_validator,
 )
 
-from domain import Grid
+from .domain import Grid
 
 
 @dataclass(frozen=True)
@@ -32,7 +32,7 @@ class Card(BaseModel):
 
     id: StrictStr
     text: StrictStr
-    provenance: StrictStr
+    origin: StrictStr
     weight: StrictFloat | StrictInt
 
     primitive: Literal["joint_gaussian"]
@@ -43,7 +43,7 @@ class Card(BaseModel):
 
     confidence: Literal["low", "medium", "high"]
 
-    @field_validator("id", "text", "provenance")
+    @field_validator("id", "text", "origin")
     @classmethod
     def validate_non_empty_strings(cls, value: str) -> str:
         if not value.strip():
@@ -114,6 +114,8 @@ def joint_peak(grid: Grid, card: Card) -> np.ndarray:
 def normalize_field(field: np.ndarray) -> np.ndarray:
     field = np.asarray(field, dtype=float)
 
+    if field.ndim != 1 or not field.size or not np.isfinite(field).all():
+        raise ValueError("Field must be a nonempty finite vector")
     minimum = np.min(field)
     maximum = np.max(field)
 
@@ -124,9 +126,9 @@ def normalize_field(field: np.ndarray) -> np.ndarray:
 
 
 CONFIDENCE_LEVELS = {
-    "low": 0.25,
+    "low": 0.20,
     "medium": 0.50,
-    "high": 0.75,
+    "high": 0.70,
 }
 
 
@@ -137,7 +139,7 @@ def trust_level(
     config_cards = config["cards"]
 
     confidence = config_cards["overall_confidence"]
-    provenance_coefficients = config_cards["provenance_coefficients"]
+    origin_coefficients = config_cards["origin_coefficients"]
 
     total_weight = sum(card.weight for card in cards)
 
@@ -146,12 +148,12 @@ def trust_level(
             "No positive card weight available. Manual review is required."
         )
 
-    provenance_reliability = sum(
-        card.weight * provenance_coefficients[card.provenance]
+    origin_reliability = sum(
+        card.weight * origin_coefficients[card.origin]
         for card in cards
     ) / total_weight
 
-    alpha = CONFIDENCE_LEVELS[confidence] * provenance_reliability
+    alpha = CONFIDENCE_LEVELS[confidence] * origin_reliability
 
     return max(0.1, min(alpha, 0.9))
 
@@ -166,7 +168,7 @@ def compile_belief(
 
     alpha = trust_level(cards, config)
 
-    base = config["cards"]["base"]
+    base = config["cards"].get("base", 0.0)
     belief_field = np.full(len(grid.raw), base, dtype=float)
 
     for card in cards:
@@ -178,3 +180,26 @@ def compile_belief(
         pi=pi,
         alpha=alpha,
     )
+
+
+def compile_group_belief(grid: Grid, config: dict, group: str) -> CompiledBelief:
+    """Adapt the existing configuration schema to the typed single-peak cards."""
+    settings = config["cards"]
+    doc = settings["beliefs"][group]
+    cards = [
+        validate_card(dict(
+            id=f"{group}-{j}", text=doc["description"], origin=peak["origin"],
+            weight=peak["weight"], primitive="joint_gaussian", axes=grid.axes,
+            center=tuple(peak["center"]), widths=tuple(peak["std"]),
+            confidence=settings["overall_confidence"]
+        )) for j, peak in enumerate(doc["peaks"])
+    ]
+    local = {"cards": {**settings, "base": doc["baseline"]}}
+    return compile_belief(grid, cards, local)
+
+
+def from_numeric(values, alpha=0.5):
+    """Numeric preference extension, not a full PSL compiler."""
+    if not 0 <= alpha <= 0.9:
+        raise ValueError("alpha must be in [0, 0.9]")
+    return CompiledBelief(normalize_field(values), float(alpha))

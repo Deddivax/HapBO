@@ -47,22 +47,22 @@ def response_indices(C, config):
 
     O = np.mean(
         expit(
-            (simulation["off_center"] - C)
-            / simulation["off_width"]
+            (simulation["utility"]["center"] - C)
+            / simulation["utility"]["width"]
         )
     )
 
     H = np.mean(
         expit(
-            (C - simulation["high_center"])
-            / simulation["high_width"]
+            (C - simulation["high_exposure"]["center"])
+            / simulation["high_exposure"]["width"]
         )
     )
 
     return O, H
 
 
-def evaluate_candidate(config, group, candidate, K):
+def evaluate_candidate(config, group, candidate, K=None):
     """
     Evaluate one candidate for one group.
 
@@ -97,7 +97,7 @@ def evaluate_candidate(config, group, candidate, K):
     }
 
 
-def make_group_simulator(config, group, K):
+def make_group_simulator(config, group, K=None):
     """
     Prepare a deterministic evaluator for one group.
 
