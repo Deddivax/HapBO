@@ -66,7 +66,7 @@
     },
     "beliefs": {
       "A": {
-        "description": "Je privilégierais une quantité modérée, répartie en trois fractions.",
+        "description": "I would advise a moderate quantity, distributed across three fractions.",
         "baseline": 0.10,
         "peaks": [
           {
@@ -78,7 +78,7 @@
         ]
       },
       "B": {
-        "description": "Si l'élimination est rapide, je fractionnerais davantage une quantité plus élevée.",
+        "description": "If the elimination is fast, I would fractionate a higher quantity more extensively.",
         "baseline": 0.10,
         "peaks": [
           {
@@ -99,6 +99,7 @@
       "ei_constrained",
       "hapbo_group",
       "hapbo_swapped",
+      "hapbo_xgb",
       "belief_only"
     ],
     "budget": 12,
@@ -116,5 +117,44 @@
     "bootstrap_sample_size": 50,
     "bootstrap_seed": 2027,
     "regret_tolerance": 1e-8
+  },
+  "xgb": {
+    "trial_sizes": [
+      1000,
+      300,
+      300
+    ],
+    "trial_seeds": [
+      17,
+      18,
+      19
+    ],
+    "model_seed": 23,
+    "hpo_seeds": [
+      1001,
+      1002,
+      1003
+    ],
+    "hpo_budget": 16,
+    "selected_seed": 1001,
+    "dose_alpha": 0.5,
+    "dose_penalty": 2.0,
+    "hpo_surrogate": {
+      "kernel": "matern52",
+      "length_scales": [
+        0.35,
+        0.35,
+        0.35,
+        0.35
+      ],
+      "noise_variance": 0.0,
+      "jitter": 1e-09,
+      "targets": {
+        "U": {
+          "mean": -0.1,
+          "amplitude": 0.1
+        }
+      }
+    }
   }
 }

@@ -48,6 +48,11 @@ class Grid:
 
     def __len__(self) -> int:
         return len(self.candidates)
+    
+    @property
+    def axes(self):
+        return ("quantity", "fractions")
+
 
 
 # ============================================================

@@ -113,3 +113,10 @@ def make_group_simulator(config, group, K):
         )
 
     return evaluate
+
+def individual_response(config, D, n, k):
+    """Same synthetic structural model, at one specified clearance rate."""
+    sim = config["simulation"]
+    C = exposure_profile(D, n, np.array([k]), time_grid(n, sim["n_time_steps"]))
+    O, H = response_indices(C, config)
+    return float(1 - O - sim["fraction_cost"] * (n - 1)), float(H)
