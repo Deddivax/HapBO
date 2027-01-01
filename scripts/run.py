@@ -1,131 +1,163 @@
-"""Run simulated CNS response-model HPO, then constrained dose exploration."""
+"""One study: tune XGBoost with random search, EI and the official HapBO engine."""
 import argparse
-import hashlib
-import importlib.metadata
+import csv
 import json
 import time
+import importlib.metadata
 from pathlib import Path
 import numpy as np
-import pandas as pd
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+PATH=Path(__file__).resolve().parent.parent
+sys.path.insert(0,str(PATH))
 
-from src import domain, simulator, belief, xgb_response, loop, gp, policy
+from src import problem, models, knowledge
+from src.upstream import BayesianOptimization, CandidateSampler, ExpectedImprovement, REVISION
+
+def write_csv(path, rows):
+    with Path(path).open("w",encoding="utf-8",newline="") as fd:
+        writer=csv.DictWriter(fd,fieldnames=list(rows[0]))
+        writer.writeheader();writer.writerows(rows)
 
 
+def episode(config,Z,evaluate,method,seed,initial,prior=None,alpha=0.):
+    """Thin experimental wrapper: all BO mathematics and ask/tell are upstream."""
+    h=config["hpo"]
+    if not 1<=len(initial)<=h["budget"]<=len(Z):
+        raise ValueError("Invalid budget")
+    sampler=CandidateSampler(Z,random_state=seed)
+    mask=np.zeros(len(Z),bool)
+    bo=None if method=="uniform" else BayesianOptimization(
+        Z,initial_indices=initial,n_initial=len(initial),random_state=seed,
+        length_scale=h["gp_length_scale"],signal_variance=h["gp_signal_variance"],
+        noise_variance=h["gp_noise_variance"],normalize_y=False,
+        kernel="matern52",acquisition="expected-improvement",maximize=True,
+        prior=prior,alpha=alpha)
+    rows=[];best=float("inf")
+    for t in range(h["budget"]):
+        raw_ei=shaped=None
+        if bo is None:
+            i=initial[t] if t<len(initial) else sampler.random(mask)
+        else:
+            i,_=bo.ask()
+            if bo.last_scores_ is not None:
+                mu,std=bo.surrogate.predict(Z)
+                ei=ExpectedImprovement(xi=0.,alpha=0.).score(
+                    mu,std,best_value=-best,excluded_mask=mask)
+                raw_ei=float(ei[i]);shaped=float(bo.last_scores_[i])
+        if mask[i]:
+            raise RuntimeError("Duplicate HPO query")
+        loss=evaluate(i)["loss"]
+        if not np.isfinite(loss):
+            raise ValueError("Non-finite validation loss")
+        if bo is not None:
+            bo.tell(i,-loss)  # maximize negative RMSE
+        mask[i]=True;best=min(best,loss)
+        rows.append({"method":method,"seed":seed,"query":t+1,"index":i,
+                     "loss":loss,"best_loss":best,"raw_ei":raw_ei,"shaped_ei":shaped})
+    return rows
 
-def run(config, out, dose_seeds):
-    out = Path(out)
-    xs = config["xgb"]
-    if len(xs["trial_sizes"]) != 3 or min(xs["trial_sizes"]) < 2 or len(xs["trial_seeds"]) != 3 or len(set(xs["trial_seeds"])) != 3:
-        raise ValueError("Three nonempty independent trial splits required")
-    if len(set(dose_seeds)) != len(dose_seeds) or not dose_seeds:
-        raise ValueError("Require unique dose seeds")
-    if xs["selected_seed"] not in xs["hpo_seeds"] or len(set(xs["hpo_seeds"])) != len(xs["hpo_seeds"]):
-        raise ValueError("Invalid HPO seeds")
-    out.mkdir(parents=True, exist_ok=False)
-    (out/"config_snapshot.json").write_text(json.dumps(config,indent=2))
-    manifest = dict(status="running", dose_seeds=dose_seeds, source="synthetic_only",
-                    versions={p: importlib.metadata.version(p) for p in ["numpy","scipy","pandas","pydantic"]})
 
-    def save_manifest():
-        (out/"manifest.json").write_text(json.dumps(manifest,indent=2))
-    save_manifest()
+def run(config,out,prior_file=None):
+    out=Path(out);out.mkdir(parents=True,exist_ok=False)
+    (out/"config.json").write_text(json.dumps(config,indent=2),encoding="utf-8")
+    manifest={"status":"running","synthetic_only":True,"upstream_revision":REVISION,
+              "versions":{**{p:importlib.metadata.version(p) for p in ("numpy","scipy","jsonschema")},
+                          "xgboost":__import__("xgboost").__version__}}
+    def save():
+        (out/"manifest.json").write_text(json.dumps(manifest,indent=2),encoding="utf-8")
+    save()
     try:
-        g = domain.build_grid(config["domain"])
-        Xs, Ys = zip(*(xgb_response.make_trial(config,g,n,s) for n,s in zip(config["xgb"]["trial_sizes"],config["xgb"]["trial_seeds"])))
-        xtr,xva,xte = Xs
-        ytr,yva,yte = Ys
-        xs = config["xgb"]
-        params,Z = xgb_response.hyper_grid()
-        pd.DataFrame(params).rename_axis("index").to_csv(out/"hyper_grid.csv")
-        evaluate, cache = xgb_response.make_hpo_evaluator(params,xtr,ytr,xva,yva,xs["model_seed"])
-        hpo_start=time.perf_counter()
-        hpo_records, hpo_decisions = [], []
-        chosen = None
-        for seed in xs["hpo_seeds"]:
-            initial = [int(np.random.default_rng(seed).integers(len(Z)))]
-            for method in ("uniform","ei","hapbo_hpo"):
-                b = xgb_response.hyper_belief(Z) if method=="hapbo_hpo" else None
-                r,d = loop.run_episode(Z,evaluate,xs["hpo_surrogate"],initial,xs["hpo_budget"],seed,method,b)
-                hpo_records.extend(dict(seed=seed,method=method,**row) for row in r)
-                hpo_decisions.extend(dict(seed=seed,method=method,**row) for row in d)
-                if seed==xs["selected_seed"] and method=="hapbo_hpo":
-                    chosen = max(r,key=lambda row:row["U"])["index"]
-        if chosen is None:
-            raise ValueError("Predeclared selection seed missing")
-        pd.DataFrame(hpo_records).to_csv(out/"hpo_steps.csv",index=False)
-        pd.DataFrame(hpo_decisions).to_csv(out/"hpo_decisions.csv",index=False)
-        hpo_seconds=time.perf_counter()-hpo_start
-        models = xgb_response.fit_models(params[chosen],np.vstack([xtr,xva]),np.vstack([ytr,yva]),xs["model_seed"])
-        test_pred = xgb_response.predict(models,xte)
-        test_report = {"chosen_index":chosen,"params":params[chosen],"validation_loss":cache[chosen]["loss"],
-                       "test":xgb_response.metrics(yte,test_pred),
-                       "constant_baseline_test":xgb_response.metrics(yte,np.tile(np.vstack([ytr,yva]).mean(axis=0),(len(yte),1))),
-                       "test_by_group":{group:xgb_response.metrics(yte[xte[:,3]==j],test_pred[xte[:,3]==j]) for j,group in enumerate(["A","B"])},
-                       "logical_queries":len(hpo_records),"unique_hpo_configurations_trained":len(cache),
-                       "hpo_model_fits":2*len(cache),"final_refits":2,"hpo_seconds":hpo_seconds}
-        (out/"xgb_report.json").write_text(json.dumps(test_report,indent=2))
-        for model,target in zip(models,["U","H"]):
-            model.save_model(out/f"xgb_{target}.json")
-        # No test metric is used to tune model, belief or optimization.
-        limit=config["constraints"]["high_exposure_max"]
-        expert={group:belief.compile_group_belief(g,config,group) for group in ["A","B"]}
-        dose_start=time.perf_counter()
-        predictions={group:xgb_response.population_predictions(models,config,g,group) for group in ["A","B"]}
-        learned={group:xgb_response.dose_belief(predictions[group],limit,xs["dose_alpha"],xs["dose_penalty"]) for group in predictions}
-        landscapes=[]
-        for group in predictions:
-            for i,c in enumerate(g.candidates):
-                landscapes.append(dict(group=group,index=i,candidate_id=c.candidate_id,D=c.D,n=c.n,
-                    pred_U=predictions[group][i,0],pred_H=predictions[group][i,1],
-                    pi_expert=expert[group].pi[i],pi_xgb=learned[group].pi[i]))
-        pd.DataFrame(landscapes).to_csv(out/"landscapes.csv",index=False)
-        steps,decisions=[],[]
-        exp=config["experiment"]
-        for gi,group in enumerate(exp["groups"]):
-            sim=simulator.make_group_simulator(config,group)
-            def dose_eval(i):
-                return sim(g.candidates[i])
-            other="B" if group=="A" else "A"
-            cards={"hapbo_group":expert[group],"hapbo_swapped":expert[other],
-                   "hapbo_xgb":learned[group],"belief_only":expert[group]}
-            for seed in dose_seeds:
-                rng=np.random.default_rng(np.random.SeedSequence([seed,gi]))
-                ref=domain.resolve_candidate(g,i=config["constraints"]["reference"]["i"],n=config["constraints"]["reference"]["n"]).candidate_id-1
-                pool=np.delete(np.arange(len(g)),ref)
-                initial=[ref,*rng.choice(pool,exp["initial_design_size"]-1,replace=False).tolist()]
-                for method in exp["methods"]:
-                    r,d=loop.run_episode(g.normalized,dose_eval,config["surrogate"],initial,exp["budget"],seed,
-                                    method,cards.get(method),limit)
-                    steps.extend(dict(group=group,seed=seed,method=method,candidate_id=row["index"]+1,**row) for row in r)
-                    decisions.extend(dict(group=group,seed=seed,method=method,**row) for row in d)
-        pd.DataFrame(steps).to_csv(out/"dose_steps.csv",index=False)
-        pd.DataFrame(decisions).to_csv(out/"dose_decisions.csv",index=False)
+        native,Z=models.hyper_grid(config)
+        label,doc,raw,pi,alpha,archive=knowledge.load(config,native,prior_file)
+        manifest.update(prior_source=label,alpha=alpha,elicitation_calls=archive["calls"] if archive else 0,
+                        in_loop_llm_calls=0,elicitation_usage=archive.get("usage") if archive else None)
+        (out/"psl.json").write_text(json.dumps(doc,indent=2),encoding="utf-8")
+        if archive is not None:
+            (out/"prior_archive.json").write_text(json.dumps(archive,indent=2),encoding="utf-8")
+        write_csv(out/"prior_map.csv",[dict(index=i,**p,pi_compiled=float(raw[i]),pi_used=float(pi[i]))
+                                      for i,p in enumerate(native)])
+
+        sizes,seeds=config["data"]["sizes"],config["data"]["seeds"]
+        if len(sizes)!=3 or len(seeds)!=3 or len(set(seeds))!=3 or min(sizes)<2:
+            raise ValueError("Three nonempty independent splits required")
+        train,val,test=[problem.trial(config,n,s) for n,s in zip(sizes,seeds)]
+        evaluate,cache=models.evaluator(config,native,train,val)
+        h=config["hpo"]
+        if not 1<=h["initial"]<=h["budget"]<=len(native) or not h["seeds"] or len(set(h["seeds"]))!=len(h["seeds"]):
+            raise ValueError("Invalid HPO design")
+        methods=("uniform","ei",label); rows=[];selected={};hpo_start=time.perf_counter()
+        for seed in h["seeds"]:
+            initial=np.random.default_rng(seed).choice(len(native),h["initial"],replace=False).tolist()
+            for method in methods:
+                trajectory=episode(config,Z,evaluate,method,seed,initial,
+                                   raw if method==label else None,alpha if method==label else 0.)
+                rows.extend(trajectory)
+                if seed==h["seeds"][0]:  # predeclared, never select by test
+                    selected[method]=min(trajectory,key=lambda r:r["loss"])["index"]
+        manifest["hpo_wall_seconds"]=time.perf_counter()-hpo_start
+        write_csv(out/"hpo.csv",rows)
+        finals=[r for r in rows if r["query"]==h["budget"]]
+        summary=[{"method":m,"mean_best_validation_loss":float(np.mean([r["best_loss"] for r in finals if r["method"]==m])),
+                  "seed_count":len(h["seeds"]),"query_budget":h["budget"]} for m in methods]
+        write_csv(out/"hpo_summary.csv",summary)
+
+        # Refit one predetermined trajectory's winner per strategy. Test is held out.
+        X=np.vstack([train[0],val[0]]);Y=np.vstack([train[1],val[1]])
+        test_rows=[];choices=[];maps=[];limit=config["simulation"]["high_exposure_max"]
+        g=problem.regimen_grid()
+        for method in methods:
+            idx=selected[method]
+            fitted=models.fit_models(config,native[idx],X,Y)
+            score=models.metrics(test[1],models.predict(fitted,test[0]))
+            test_rows.append({"method":method,"index":idx,**native[idx],**score})
+            if method==label:
+                for k,model in zip(("U","H"),fitted):
+                    model.save_model(out/f"xgb_{k}.json")
+            for group in problem.GROUPS:
+                features,N,J=problem.population_features(config,group)
+                pred=problem.group_average(models.predict(fitted,features),N,J)
+                choice=problem.candidate_choice(pred,limit)
+                # Retrospective audit only, after prediction-based choice is locked.
+                truth=problem.group_average(problem.responses(features,config),N,J)
+                oracle=problem.candidate_choice(truth,limit)
+                row={"method":method,"group":group,"status":"abstain" if choice is None else "chosen",
+                     "quantity":None,"fractions":None,"pred_U":None,"pred_H":None,
+                     "truth_U":None,"truth_H":None,"truth_feasible":None,"regret":None}
+                if choice is not None:
+                    d,n=g[choice];u,v=pred[choice];tu,th=truth[choice]
+                    row.update(quantity=float(d),fractions=int(n),pred_U=float(u),pred_H=float(v),
+                               truth_U=float(tu),truth_H=float(th),truth_feasible=bool(th<=limit),
+                               regret=float(truth[oracle,0]-tu) if th<=limit and oracle is not None else None)
+                choices.append(row)
+                if method==label:
+                    maps.extend({"group":group,"quantity":float(d),"fractions":int(n),
+                                 "pred_U":float(u),"pred_H":float(v),"truth_U":float(tu),"truth_H":float(th)}
+                                for (d,n),(u,v),(tu,th) in zip(g,pred,truth))
+        write_csv(out/"test_metrics.csv",test_rows)
+        write_csv(out/"dose_choices.csv",choices)
+        write_csv(out/"dose_map.csv",maps)
+        manifest.update(status="complete",logical_hpo_queries=len(rows),unique_hpo_configurations=len(cache),
+                        training_fits=2*len(cache),refits=2*len(methods),candidate_count=len(native))
+        save()
     except Exception as exc:
-        manifest.update(status="failed",error=str(exc));save_manifest()
-        raise
-    manifest.update(status="complete",hpo_queries=len(hpo_records),dose_queries=len(steps),dose_seconds=time.perf_counter()-dose_start)
-    manifest["config_sha256"]=hashlib.sha256((out/"config_snapshot.json").read_bytes()).hexdigest()
-    save_manifest()
+        manifest.update(status="failed",error=str(exc));save();raise
+    print(json.dumps(manifest,indent=2))
+    print("Inspect hpo_summary.csv, test_metrics.csv and dose_choices.csv.")
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config",default="configs/base.json")
-    parser.add_argument("--out",required=True)
-    parser.add_argument("--dose-seeds",type=int,default=10)
-    parser.add_argument("--quick",action="store_true",help="Small HPO/debug campaign")
-    a=parser.parse_args()
-    c=json.loads(Path(a.config).read_text())
-    if a.quick:
-        c["xgb"]["hpo_seeds"]=[c["xgb"]["selected_seed"]]
-        c["xgb"]["hpo_budget"]=4
-        c["xgb"]["trial_sizes"]=[200,100,100]
-    if a.dose_seeds <1:
-        parser.error("--dose-seeds must be positive")
-    run(c,a.out,list(range(c["experiment"]["seeds"]["start"],c["experiment"]["seeds"]["start"]+a.dose_seeds)))
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config",default="configs/base.json")
+    p.add_argument("--out",required=True)
+    p.add_argument("--llm-prior",type=Path)
+    p.add_argument("--quick",action="store_true")
+    args=p.parse_args()
+    c=json.loads(Path(args.config).read_text(encoding="utf-8"))
+    if args.quick:
+        c["hpo"].update(seeds=c["hpo"]["seeds"][:1],budget=4)
+        c["data"]["sizes"]=[200,100,100]
+    run(c,args.out,args.llm_prior)
 
 if __name__=="__main__":
     main()
